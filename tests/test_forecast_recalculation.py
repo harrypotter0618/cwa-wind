@@ -76,6 +76,30 @@ class ForecastRecalculationTests(unittest.TestCase):
         self.assertGreater(after["samples"][-1]["headwind_mps"], first["samples"][-1]["headwind_mps"])
         self.assertGreater(after["samples"][-1]["wind_delay_minutes"], 0)
 
+    def test_long_ride_uses_native_weather_spacing_without_prefetching_cold_hours(self):
+        route = api.parse_gpx((ROOT / "ride-api/routes/current.gpx").read_bytes())
+        with (
+            patch.object(api, "load_current_route", return_value={"route": route, "source": "test"}),
+            patch.object(api, "_probe_remote_grib_meta", return_value={"init_epoch": self.init}) as probe,
+            patch.object(api, "get_grid_mappings", return_value=None) as mappings,
+            patch.object(api, "saved_uv_for_cycle", return_value=None),
+            patch.object(api, "load_uv_many_for_cycle", side_effect=self.forecast_field) as load_fields,
+        ):
+            response = self.client.get("/route-forecast", params={
+                "departure": DEPARTURE, "retain_forecast": "true",
+                "speed_kmh": 25, "step_km": 10, "end_km": 165,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        counters = result["performance"]
+        self.assertGreater(counters["terrain_sample_points"], 650)
+        self.assertLess(counters["weather_sample_points"], 75)
+        self.assertEqual(len(mappings.call_args.args[0]), counters["weather_sample_points"])
+        self.assertEqual(result["summary"]["samples_available"], 18)
+        self.assertEqual(result["saved_forecast_hours"], [0, 6, 12, 18])
+        self.assertEqual([call.args[0] for call in load_fields.call_args_list], [0, 6, 12, 18])
+        self.assertNotIn(24, [call.args[0] for call in probe.call_args_list])
+
     def test_expired_snapshot_requires_explicit_update(self):
         response = self.client.post("/route-recalculate", data={"forecast_session": "a" * 32})
         self.assertEqual(response.status_code, 410)

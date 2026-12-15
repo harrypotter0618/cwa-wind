@@ -1,4 +1,5 @@
 
+from bisect import bisect_left
 import datetime as dt
 import math
 import logging
@@ -25,7 +26,7 @@ from eccodes import (
     codes_write,
 )
 
-VERSION = "0.2.13"
+VERSION = "0.2.14"
 MODEL_NAME = "CWA WRF-3KM"
 MAX_FH = 84
 STEP_H = 6
@@ -70,6 +71,7 @@ _range_probe_cache = {"ts": 0.0, "result": None}
 _route_cache = {"ts": 0.0, "route": None, "source": None}
 FORECAST_SESSION_TTL = 6 * 3600
 MAX_FORECAST_SESSIONS = 8
+WEATHER_SAMPLE_KM = 3.0
 _forecast_sessions = {}
 _forecast_sessions_lock = threading.Lock()
 
@@ -1511,8 +1513,22 @@ def read_uv_many(path: Path, coords):
     return meta, found["u"], found["v"]
 
 
-def load_uv_many_for_cycle(fh: int, coords, expected_init: int, gridmap=None):
-    uv_path, meta = build_uv10_cache(fh)
+def saved_uv_for_cycle(fh, expected_init):
+    path, meta_path = uv_cache_paths(fh)
+    meta = _read_uv_meta(meta_path)
+    if meta and meta.get("init_epoch") == expected_init and path.is_file():
+        return path, meta
+    return None
+
+
+def load_uv_many_for_cycle(fh: int, coords, expected_init: int, gridmap=None, *, cache_only=False):
+    if cache_only:
+        cached = saved_uv_for_cycle(fh, expected_init)
+        if cached is None:
+            raise RuntimeError(f"No saved data for forecast hour {fh:03d}")
+        uv_path, meta = cached
+    else:
+        uv_path, meta = build_uv10_cache(fh)
     got_init = int(meta["init_epoch"])
 
     if gridmap is not None:
@@ -2066,20 +2082,57 @@ def save_forecast_session(arguments, route_distance, route_samples, fields, cycl
     return token
 
 
-def wind_at_eta(fields, init, eta, index, km):
+def weather_sample_coords(route, samples, start_km, final_km, retain_forecast):
+    if retain_forecast:
+        # Keep road headings and slopes at 250 m. Resolve the much coarser WRF
+        # grid only every 3 km plus every exact table and rest-point location.
+        count = max(1, math.ceil((final_km - start_km) / WEATHER_SAMPLE_KM))
+        weather_kms = sorted(
+            {sample["km"] for sample in samples if sample["display"]}
+            | {start_km, final_km}
+            | {start_km + (final_km - start_km) * i / count for i in range(1, count)}
+        )
+    else:
+        weather_kms = [sample["km"] for sample in samples]
+
+    coords = []
+    for km in weather_kms:
+        point = route_point_at_km(route, km)
+        coords.append((point["lat"], point["lon"]))
+    for sample in samples:
+        km = sample["km"]
+        upper = min(bisect_left(weather_kms, km), len(weather_kms) - 1)
+        if weather_kms[upper] == km or not upper:
+            sample["weather_lookup"] = (upper, upper, 0.0)
+        else:
+            lower = upper - 1
+            weight = (km - weather_kms[lower]) / (weather_kms[upper] - weather_kms[lower])
+            sample["weather_lookup"] = (lower, upper, weight)
+    return coords
+
+
+def wind_at_eta(fields, init, eta, sample):
     fh = (eta - init) / 3600
     lower = math.floor(fh / STEP_H) * STEP_H
     upper = math.ceil(fh / STEP_H) * STEP_H
     low, high = fields.get(lower, {}), fields.get(upper, {})
-    if not (low.get("matches_expected_cycle") and high.get("matches_expected_cycle")):
+    missing = sorted({hour for hour, field in ((lower, low), (upper, high))
+                      if not field.get("matches_expected_cycle")})
+    if missing:
         raise HTTPException(409, detail={
             "code": "FORECAST_SESSION_OUT_OF_RANGE",
-            "message": f"KM {km:.1f}，{iso_taipei(eta)} 超出這次保留的預報時段。可調整試算參數，或按「更新預報」。",
+            "missing_forecast_hours": missing,
+            "message": f"KM {sample['km']:.1f}，{iso_taipei(eta)} 超出這次保留的預報時段。可調整試算參數，或按「更新預報」。",
         })
     alpha = (fh - lower) / (upper - lower) if upper != lower else 0
-    return tuple(low[k]["values"][index] + alpha *
-                 (high[k]["values"][index] - low[k]["values"][index])
-                 for k in ("u", "v"))
+    first, last, weight = sample["weather_lookup"]
+    result = []
+    for component in ("u", "v"):
+        low_values, high_values = low[component]["values"], high[component]["values"]
+        before = low_values[first] + weight * (low_values[last] - low_values[first])
+        after = high_values[first] + weight * (high_values[last] - high_values[first])
+        result.append(before + alpha * (after - before))
+    return result
 
 
 def cycling_speed_mps(rider, grade, heading, u=0.0, v=0.0):
@@ -2122,7 +2175,7 @@ def apply_ride_timing(samples, rests, departure_epoch, speed_kmh, rider=None,
                 if fields is not None:
                     for _ in range(2):
                         eta = departure_epoch + elapsed + rest_minutes * 60 + distance_m / speed
-                        u, v = wind_at_eta(fields, init, eta, i, sample["km"])
+                        u, v = wind_at_eta(fields, init, eta, sample)
                         speed = cycling_speed_mps(rider, grade, heading, u, v)
             else:
                 no_wind_elapsed += distance_m / speed
@@ -2236,7 +2289,8 @@ def _calculate_route_forecast(
     applied_rider = rider if has_elevation else None
     if session is None:
         apply_ride_timing(route_samples, active_rests, departure_epoch, speed_kmh, applied_rider)
-        coords = [(x["lat"], x["lon"]) for x in route_samples]
+        coords = weather_sample_coords(route, route_samples, start_km, final_km, retain_forecast)
+        diag(f"[ROUTE_FORECAST] weather_points={len(coords)} terrain_points={len(route_samples)}")
         # Determine the newest published FH000 cycle using a lightweight probe,
         # then select the newest *coherent* published cycle that covers all ETAs.
         # This keeps long rides usable while a fresh CWA cycle is still rolling out.
@@ -2273,13 +2327,12 @@ def _calculate_route_forecast(
         model_end = init + MAX_FH * 3600
         sorted_hours = cycle_pick["needed_hours"]
         if retain_forecast:
-            probe_cache = {}
             minimum = max(0, min(sorted_hours) - STEP_H)
             maximum = min(MAX_FH, max(sorted_hours) + STEP_H)
             additional_hours = [
                 fh for fh in range(minimum, maximum + 1, STEP_H)
                 if fh not in sorted_hours
-                and _probe_published_cycle_for_fh(fh, probe_cache).get("init_epoch") == init
+                and saved_uv_for_cycle(fh, init) is not None
             ]
         else:
             additional_hours = []
@@ -2299,16 +2352,19 @@ def _calculate_route_forecast(
         if sorted_hours:
             diag("[ROUTE_FORECAST] preparing reusable WRF grid-index map")
             try:
-                gridmap = get_grid_mappings(coords, reference_fh=0)
+                gridmap = get_grid_mappings(coords, reference_fh=sorted_hours[0])
             except Exception as e:
                 diag(f"[GRIDMAP] unavailable; using legacy nearest search: {e}")
 
         fields = {}
-        for fh in sorted(set(sorted_hours + additional_hours)):
+        for fh in sorted_hours + additional_hours:
             fh_t0 = time.time()
             diag(f"[ROUTE_FORECAST] fh={fh:03d} begin")
             try:
-                fields[fh] = load_uv_many_for_cycle(fh, coords, init, gridmap)
+                if fh in additional_hours:
+                    fields[fh] = load_uv_many_for_cycle(fh, coords, init, gridmap, cache_only=True)
+                else:
+                    fields[fh] = load_uv_many_for_cycle(fh, coords, init, gridmap)
             except Exception as e:
                 if fh not in additional_hours:
                     raise
@@ -2334,7 +2390,10 @@ def _calculate_route_forecast(
                 rain_hours.update(h for h in window if h > 0)
         for fh in sorted(rain_hours - fields.keys()):
             try:
-                path, _ = build_uv10_cache(fh)
+                cached = saved_uv_for_cycle(fh, init)
+                if retain_forecast and cached is None:
+                    continue
+                path, _ = cached or build_uv10_cache(fh)
                 rain = read_precipitation_many(path, coords, init, fh, gridmap)
                 fields[fh] = {"precipitation": rain}
             except Exception as e:
@@ -2347,6 +2406,39 @@ def _calculate_route_forecast(
         model_end = init + MAX_FH * 3600
         fields = session["fields"]
 
+    timing_error = None
+    # A power-based ETA may require the next forecast hour beyond the still-air
+    # estimate. Fetch it only during an explicit update and only from this cycle.
+    missing_probes = {}
+    for attempt in range(3):
+        try:
+            moving_seconds = apply_ride_timing(
+                route_samples, active_rests, departure_epoch, speed_kmh, applied_rider,
+                fields if applied_rider else None, init,
+            )
+            time_specs, _ = _time_specs_for_cycle(route_samples, init)
+            if time_specs is None:
+                raise HTTPException(409, detail={
+                    "code": "FORECAST_SESSION_OUT_OF_RANGE",
+                    "message": "新的抵達時間超出此輪預報範圍。可調整參數，或按「更新預報」。",
+                })
+            if applied_rider or session is not None:
+                for sample in route_samples:
+                    wind_at_eta(fields, init, sample["eta_epoch"], sample)
+            timing_error = None
+            break
+        except HTTPException as exc:
+            timing_error = exc
+            missing = exc.detail.get("missing_forecast_hours", [])
+            if (session is not None or not applied_rider or not missing
+                    or attempt == 2 or any(hour not in AVAILABLE_HOURS for hour in missing)):
+                break
+            if any(_probe_published_cycle_for_fh(hour, missing_probes).get("init_epoch") != init
+                   for hour in missing):
+                break
+            for hour in missing:
+                fields[hour] = load_uv_many_for_cycle(hour, coords, init, gridmap)
+
     if retain_forecast:
         good_hours = sorted(fh for fh, field in fields.items() if field.get("matches_expected_cycle"))
     if retain_forecast and session is None and good_hours:
@@ -2356,27 +2448,10 @@ def _calculate_route_forecast(
             "step_km": step_km, "start_km": start_km, "end_km": end_km,
             "rest_points": rest_points, "retain_forecast": True,
         }, route_distance, route_samples, fields, cycle_pick)
-
-    try:
-        moving_seconds = apply_ride_timing(
-            route_samples, active_rests, departure_epoch, speed_kmh, applied_rider,
-            fields if applied_rider else None, init,
-        )
-        time_specs, _ = _time_specs_for_cycle(route_samples, init)
-        if time_specs is None:
-            raise HTTPException(409, detail={
-                "code": "FORECAST_SESSION_OUT_OF_RANGE",
-                "message": "新的抵達時間超出此輪預報範圍。可調整參數，或按「更新預報」。",
-            })
-        if applied_rider or session is not None:
-            for i, (sample, spec) in enumerate(zip(route_samples, time_specs)):
-                if spec["lo"] not in good_hours or spec["hi"] not in good_hours:
-                    wind_at_eta(fields, init, sample["eta_epoch"], i, sample["km"])
-
-    except HTTPException as exc:
+    if timing_error is not None:
         if session_token:
-            exc.detail["forecast_session"] = session_token
-        raise
+            timing_error.detail["forecast_session"] = session_token
+        raise timing_error
 
     arrivals = {p["km"]: p["eta_epoch"] for p in route_samples}
     timed_rests = []
@@ -2394,9 +2469,10 @@ def _calculate_route_forecast(
     unavailable_count = 0
 
     previous_sample = None
-    for i, (sample, spec) in enumerate(zip(route_samples, time_specs)):
+    for sample, spec in zip(route_samples, time_specs):
         if not sample["display"]:
             continue
+        i = sample["weather_lookup"][0]
         base = {
             "km": round(sample["km"], 2),
             "lat": round(sample["lat"], 6),
@@ -2583,6 +2659,8 @@ def _calculate_route_forecast(
         ] if retain_forecast else [],
         "performance": {
             "uv10_compact_cache": True,
+            "weather_sample_points": 1 + max(p["weather_lookup"][1] for p in route_samples),
+            "terrain_sample_points": len(route_samples),
             "grid_index_cache": True,
             "fast_value_array_lookup": True,
             "concurrency_safe_uv_cache": True,
