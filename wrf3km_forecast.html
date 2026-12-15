@@ -186,7 +186,7 @@
       <div class="subtitle">正式路線預設使用 current.gpx；也可臨時上傳 GPX 試算，不會覆蓋 current.gpx。 新模式發布期間不鎖死出發時間，並自動尋找能完整涵蓋整趟的單一 cycle。</div>
       <div id="apiState" class="api-state">API：檢查中…</div>
     </div>
-    <div class="version">UI V0.4.8</div>
+    <div class="version">UI V0.4.9</div>
   </header>
 
   <section class="panel">
@@ -252,6 +252,29 @@
       </div>
     </div>
 
+    <div class="grid2" style="margin-top:12px">
+      <div>
+        <label for="rideMode">估時方式</label>
+        <select id="rideMode">
+          <option value="speed">固定均速</option>
+          <option value="power">風坡估時（固定功率）</option>
+        </select>
+      </div>
+    </div>
+    <div id="riderInputs" class="grid2 hidden" style="margin-top:10px">
+      <div>
+        <label for="powerW">目標功率 W（選填）</label>
+        <input id="powerW" type="number" min="25" max="1000" step="any" placeholder="預設 160">
+      </div>
+      <div>
+        <label for="riderCda">CdA m²（選填）</label>
+        <input id="riderCda" type="number" min="0.10" max="1.50" step="any" placeholder="預設 0.38">
+      </div>
+      <div>
+        <label for="riderMass">人車含裝備總重 kg（選填）</label>
+        <input id="riderMass" type="number" min="30" max="250" step="any" placeholder="預設 94">
+      </div>
+    </div>
     <div id="rangeInfo" class="forecast-range">正在讀取 WRF3KM 可用預報時段…</div>
 
     <div class="toggle-row">
@@ -273,13 +296,15 @@
     </div>
 
     <div class="actions">
-      <button id="runBtn" class="primary">計算預報</button>
+      <button id="runBtn" class="primary">更新預報</button>
+      <button id="recalculateBtn" class="secondary" disabled>重新試算</button>
       <button id="nowBtn" class="secondary">出發時間設為現在</button>
       <button id="csvBtn" class="secondary" disabled>下載 CSV</button>
       <button id="pdfBtn" class="secondary" disabled>整頁 PDF（不分頁）</button>
       <button id="printBtn" class="secondary" disabled>紙張列印／PDF</button>
     </div>
     <div class="note">整頁 PDF：完整長頁、可放大閱讀；紙張列印：A4 橫式分頁，圖表與表格列不截斷。輸出目前已計算結果。</div>
+    <div class="note">更新預報會查詢最新可用的模式批次。重新試算會沿用本頁已取得的同一批預報，套用新的騎乘參數。</div>
     <div id="status" class="status"></div>
     <div class="note">
       「全程」模式不傳 end_km，後端會自動用目前 GPX 的真實總長，因此換路線不需要手動改 352 km。
@@ -370,6 +395,10 @@
         </div>
       </div>
       <div class="chart-box" style="margin-top:14px">
+        <div class="chart-title">路線海拔（m）</div>
+        <canvas id="elevationChart"></canvas>
+      </div>
+      <div class="chart-box" style="margin-top:14px">
         <div class="chart-title">沿途預報氣溫（°C）</div>
         <canvas id="temperatureChart"></canvas>
       </div>
@@ -383,6 +412,7 @@
           <thead>
             <tr>
               <th>里程</th><th>ETA</th><th>累計休息</th><th>模式提前量</th><th>騎乘方向</th>
+              <th>海拔</th><th>前段均坡</th><th>前段均速</th><th>前段風況時間差（比無風）</th>
               <th>預報氣溫 °C</th><th>時段雨量 mm／6 h</th><th>風向（FROM）</th><th>風速</th><th>順風</th><th>逆風</th>
               <th>側風</th><th>沿線效益</th><th>相對角</th><th>方向分類</th><th>騎乘感受</th><th>取樣格距</th>
             </tr>
@@ -415,6 +445,8 @@
   let currentGeometry = [];
   let routeGeometry = [];
   let lastData = null;
+  let savedForecast = null;
+  let forecastBusy = false;
   let forecastRange = null;
   let restPoints = [];
   let activePlanKey = null;
@@ -510,6 +542,8 @@
 
   function resetPlanningForRoute(message='已切換路線，套用此路線的休息點。'){
     lastData=null;
+    savedForecast=null;
+    syncRecalculateButton();
     $('results').classList.add('hidden');
     $('csvBtn').disabled=true;$('pdfBtn').disabled=true;$('printBtn').disabled=true;
     renderRestList();
@@ -586,6 +620,7 @@
   }
 
   function invalidateForecast(message='休息點已變更，請重新計算預報。'){
+    syncRecalculateButton();
     if(lastData){
       lastData=null;
       $('results').classList.add('hidden');
@@ -899,7 +934,9 @@
       if(detail?.code==='NO_COHERENT_PUBLISHED_CYCLE'){
         msg='CWA 正在切換模式批次，目前找不到一個「單一 cycle」可以完整涵蓋這趟騎乘。系統沒有混用不同批次；請稍後再算，或改近一點的出發時間。';
       }
-      throw new Error(msg);
+      const error=new Error(msg);
+      error.detail=detail;
+      throw error;
     }
     return data;
   }
@@ -1072,6 +1109,10 @@
       departureDate:$('departureDate').value,
       departureTime:$('departureTime').value,
       speed:$('speed').value,
+      rideMode:$('rideMode').value,
+      powerW:$('powerW').value,
+      riderCda:$('riderCda').value,
+      riderMass:$('riderMass').value,
       step:$('step').value,
       custom:$('customSegmentToggle').checked,
       startKm:$('startKm').value,
@@ -1087,6 +1128,9 @@
       $('departureTime').value=x.departureTime;
     }else setNow();
     $('speed').value=x.speed||25;
+    $('rideMode').value=x.rideMode==='power'?'power':'speed';
+    for(const id of ['powerW','riderCda','riderMass']) $(id).value=x[id]??'';
+    $('riderInputs').classList.toggle('hidden',$('rideMode').value!=='power');
     $('step').value=x.step||10;
     $('customSegmentToggle').checked=Boolean(x.custom);
     $('startKm').value=x.startKm||0;
@@ -1098,6 +1142,7 @@
     $('customSegment').classList.toggle('hidden',!$('customSegmentToggle').checked);
     updateForecastWindow();
     renderRestList();
+    syncRecalculateButton();
   }
 
   function validateSettings(){
@@ -1114,95 +1159,111 @@
       if(!(a>=0&&b>a)) throw new Error('自訂起訖里程有誤');
       if(Number.isFinite(d)&&a>d) throw new Error('起始里程超過路線總長');
     }
+  }
 
-    if(forecastRange){
-      const dep=selectedDepartureDate();
-      const dist=selectedSegmentDistance();
-      const durationH=dist/speed + selectedRestMinutes()/60;
-      const arrival=new Date(dep.getTime()+durationH*3600000);
-      const hardLast=forecastRange.theoretical || forecastRange.last;
-      const latestDeparture=new Date(hardLast.getTime()-durationH*3600000);
+  function forecastPlanKey(){
+    const custom=$('customSegmentToggle').checked;
+    return JSON.stringify([
+      activePlanKey, routeMode, departureIso(), Number($('step').value),
+      custom ? Number($('startKm').value) : 0,
+      custom ? Number($('endKm').value) : null,
+      restPayload()
+    ]);
+  }
 
-      if(dep<forecastRange.first){
-        throw new Error(`出發時間太早。目前模式從 ${fmtFullTaipei(forecastRange.first)} 才開始有效。`);
-      }
-      if(dep>latestDeparture || arrival>hardLast){
-        throw new Error(
-          `超出 WRF3KM FH084 理論預報範圍。依目前路線與速度，最晚出發約 ${fmtFullTaipei(latestDeparture)}；`+
-          `你目前設定預估抵達 ${fmtFullTaipei(arrival)}，模式理論最遠到 ${fmtFullTaipei(hardLast)}。`
-        );
-      }
-      // publishingComplete=false 時不阻擋送出。
-      // 後端會對尚未同步的新 cycle FH 安全標示 degraded / unavailable。
+  function syncRecalculateButton(){
+    const reusable=savedForecast && savedForecast.plan===forecastPlanKey();
+    $('recalculateBtn').disabled=forecastBusy||!reusable;
+  }
+
+  function fillRideParameters(payload){
+    const speed=Number($('speed').value);
+    if(!(speed>=5&&speed<=60)) throw new Error('平均移動速度需在 5–60 km/h');
+    payload.append('speed_kmh',String(speed));
+    if($('rideMode').value!=='power') return;
+    payload.append('power_mode','true');
+    for(const [id,key] of [['powerW','power_w'],['riderCda','cda'],['riderMass','mass_kg']]){
+      const field=$(id);
+      if(!field.checkValidity()) throw new Error(field.labels[0].textContent+'超出可輸入範圍。');
+      if(field.value!=='') payload.append(key,field.value);
     }
   }
 
-  async function runForecast(){
+  async function runForecast(recalculate=false){
     saveSettings();
-    try{validateSettings()}catch(e){setStatus(e.message,true);return}
+    const plan=forecastPlanKey();
+    if(recalculate && savedForecast?.plan!==plan) return;
 
-    $('runBtn').disabled=true;
-    $('csvBtn').disabled=true;$('pdfBtn').disabled=true;$('printBtn').disabled=true;
     const isUpload=routeMode==='upload';
-    setStatus(isUpload
-      ? `正在上傳 ${temporaryFile.name} 並計算 WRF3KM…`
-      : '正在使用 current.gpx 計算 WRF3KM…');
+    const payload=new FormData();
+    let url, options;
+    try{
+      fillRideParameters(payload);
+      if(recalculate){
+        url=`${API_BASE}/route-recalculate`;
+        payload.append('forecast_session',savedForecast.token);
+        options={method:'POST',body:payload};
+      }else{
+        validateSettings();
+        payload.append('retain_forecast','true');
+        payload.append('departure',departureIso());
+        payload.append('step_km',$('step').value);
+        const custom=$('customSegmentToggle').checked;
+        payload.append('start_km',custom?$('startKm').value:'0');
+        if(custom) payload.append('end_km',$('endKm').value);
+        if(restPoints.length) payload.append('rest_points',JSON.stringify(restPayload()));
+        if(isUpload){
+          url=`${API_BASE}/route-forecast-upload`;
+          payload.append('file',temporaryFile,temporaryFile.name);
+          options={method:'POST',body:payload};
+        }else{
+          url=`${API_BASE}/route-forecast?${new URLSearchParams(payload)}`;
+          options={};
+        }
+      }
+    }catch(e){setStatus(e.message,true);return}
 
-    const speed=Number($('speed').value);
-    const step=Number($('step').value);
-    const custom=$('customSegmentToggle').checked;
-    const startKm=custom?Number($('startKm').value):0;
-    const endKm=custom?Number($('endKm').value):null;
-    const dep=departureIso();
-
+    forecastBusy=true;
+    $('runBtn').disabled=true;
+    syncRecalculateButton();
+    setStatus(recalculate?'沿用已保留的預報資料重新試算…':'正在查詢可用批次並取得預報…');
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),360000);
 
     try{
       const t0=performance.now();
-      let data;
-
-      if(isUpload){
-        const fd=new FormData();
-        fd.append('file',temporaryFile,temporaryFile.name);
-        fd.append('departure',dep);
-        fd.append('speed_kmh',String(speed));
-        fd.append('step_km',String(step));
-        fd.append('start_km',String(startKm));
-        if(endKm!==null) fd.append('end_km',String(endKm));
-        if(restPoints.length) fd.append('rest_points',JSON.stringify(restPayload()));
-        data=await fetchJson(`${API_BASE}/route-forecast-upload`,{
-          method:'POST',body:fd,signal:controller.signal
-        });
-      }else{
-        const u=new URL(`${API_BASE}/route-forecast`);
-        u.searchParams.set('departure',dep);
-        u.searchParams.set('speed_kmh',String(speed));
-        u.searchParams.set('step_km',String(step));
-        u.searchParams.set('start_km',String(startKm));
-        if(endKm!==null) u.searchParams.set('end_km',String(endKm));
-        if(restPoints.length) u.searchParams.set('rest_points',JSON.stringify(restPayload()));
-        data=await fetchJson(u.toString(),{signal:controller.signal});
+      const data=await fetchJson(url,{...options,signal:controller.signal});
+      if(plan!==forecastPlanKey()){
+        setStatus('路線設定已變更，請依目前設定更新預報。');
+        return;
       }
 
+      savedForecast=data.forecast_session?{plan,token:data.forecast_session}:null;
       lastData=data;
       renderAll(data);
-      const sec=(performance.now()-t0)/1000;
-      const av=data.summary?.samples_available??0,total=data.summary?.samples_total??0;
-      const un=data.summary?.samples_unavailable??0,dg=data.summary?.samples_degraded??0;
-      const fallbackH=Number(data.model_cycle?.fallback_from_latest_hours||0);
-      const cycleNote=fallbackH>0?`；已自動退回上一輪 ${fallbackH} 小時的完整 cycle`:'';
-      const rolloutNote=(un>0||dg>0)?`；降級 ${dg}、暫不可用 ${un}`:'';
-      setStatus(`完成：${av}/${total} 個取樣點可用${cycleNote}${rolloutNote}；等待 ${sec.toFixed(1)} 秒。路線來源：${data.route?.route_id==='temporary_upload'?'臨時 GPX':'current.gpx'}`);
+      const sec=((performance.now()-t0)/1000).toFixed(1);
+      const available=data.summary?.samples_available??0,total=data.summary?.samples_total??0;
+      const fallback=data.model_cycle?.fallback_from_latest_hours??0;
+      const dataNote=data.ride?.elevation_missing?'｜GPX 高程不完整，已採用固定均速':'';
+      const cycle=fmtFullTaipei(new Date(data.model_cycle.initial_time_taipei));
+      const result=recalculate?'已使用保留的預報重新試算':'預報已更新';
+      const cacheNote=!savedForecast?'｜這次未取得可重新試算的資料':'';
+      setStatus(`${result}｜批次 ${cycle}${fallback?`（退回 ${fallback} 小時）`:''}｜${available}/${total} 個取樣點可用｜${sec} 秒${dataNote}${cacheNote}`);
       $('csvBtn').disabled=false;$('pdfBtn').disabled=false;$('printBtn').disabled=false;
     }catch(e){
-      const msg=e.name==='AbortError'
-        ?'逾時：等待 API 超過 6 分鐘。請查看 Render Log 是否在冷啟動或下載新模式資料。'
-        :'計算失敗：'+e.message;
-      setStatus(msg,true);
+      if(plan===forecastPlanKey() && e.detail?.forecast_session){
+        savedForecast={plan,token:e.detail.forecast_session};
+      }else if(recalculate && e.detail?.code==='FORECAST_SESSION_EXPIRED'){
+        savedForecast=null;
+      }
+      const msg=e.name==='AbortError'?'等待 API 超過 6 分鐘。':e.message;
+      const retained=!recalculate&&e.detail?.forecast_session?'（已保留這次取得的預報）':'';
+      setStatus((recalculate?'重新試算失敗：':'更新預報失敗：')+msg+retained,true);
     }finally{
       clearTimeout(timer);
+      forecastBusy=false;
       $('runBtn').disabled=false;
+      syncRecalculateButton();
     }
   }
 
@@ -1273,6 +1334,7 @@
       drawAlongChart(data.samples||[]);
       drawSpeedChart(data.samples||[]);
       drawTemperatureChart(data.samples||[]);
+      drawElevationChart(data.elevation_profile||[]);
     });
   }
 
@@ -1308,6 +1370,8 @@
         cycle.using_fallback_cycle
           ? `最新 ${fmtDateTime(cycle.latest_initial_time_taipei)} 尚在發布中；本次自動退回 ${cycle.fallback_from_latest_hours||0} h · 可用至 ${fmtDateTime(cycle.last_valid_time_taipei)}`
           : `本次使用最新 cycle · 模型範圍至 ${fmtDateTime(cycle.last_valid_time_taipei)}`],
+      ['騎乘估時',ride.power_model?`${ride.power_model.power_w} W`:'固定均速',
+        ride.power_model?`CdA ${ride.power_model.cda} m² · ${ride.power_model.mass_kg} kg · 下坡最高 60 km/h`:`${ride.speed_kmh} km/h`],
       ['預報提前量',`${fmtLead(depLead)} → ${fmtLead(arrLead)}`,`<span class="${band.cls}">使用提示：${band.label}</span>`],
       ['最大順風',maxTail,s.max_tailwind?`${s.max_tailwind.wind_direction_text} · ${fmtTime(s.max_tailwind.eta_taipei)}`:'—'],
       ['最大逆風',maxHead,s.max_headwind?`${s.max_headwind.wind_direction_text} · ${fmtTime(s.max_headwind.eta_taipei)}`:'—'],
@@ -1339,13 +1403,18 @@
 
   function renderTable(data){
     const init=data.model_cycle?.initial_time_taipei;
+    const value=(v,unit,signed=false)=>typeof v==='number'?`${signed&&v>0?'+':''}${v} ${unit}`:'—';
     $('tbody').innerHTML=(data.samples||[]).map(x=>{
       const lh=leadHours(x.eta_taipei,init),band=leadBand(lh);
       const baseStart=`<td><strong>KM${x.km}</strong></td>
         <td>${fmtTime(x.eta_taipei)}</td>
         <td>${Number(x.rest_delay_minutes||0)} 分</td>
         <td><span class="${band.cls}">${fmtLead(lh)} · ${band.label}</span></td>
-        <td>${x.heading_text||'—'} ${Number.isFinite(Number(x.heading_deg))?Number(x.heading_deg).toFixed(1)+'°':'—'}</td>`;
+        <td>${x.heading_text||'—'} ${Number.isFinite(Number(x.heading_deg))?Number(x.heading_deg).toFixed(1)+'°':'—'}</td>
+        <td>${value(x.elevation_m,'m')}</td>
+        <td>${value(x.average_grade_pct,'%',true)}</td>
+        <td>${value(x.estimated_speed_kmh,'km/h')}</td>
+        <td>${value(x.wind_delay_minutes,'分',true)}</td>`;
 
       if(!x.available){
         return `<tr>${baseStart}
@@ -1454,6 +1523,28 @@
     state.temperatureHit.forEach(p=>{ctx.fillStyle='#fb923c';ctx.beginPath();ctx.arc(p.x,p.y,2.5,0,Math.PI*2);ctx.fill();});
   }
 
+  function drawElevationChart(profile){
+    const {ctx,w,h}=prepCanvas($('elevationChart'));
+    const valid=profile.filter(p=>typeof p[1]==='number');
+    if(!valid.length){
+      ctx.fillStyle='#94a3b8';ctx.font='12px -apple-system,Segoe UI,sans-serif';
+      ctx.fillText('GPX 未提供可用的高程',20,30);
+      return;
+    }
+    const elevations=valid.map(p=>p[1]);
+    const {x,y}=axes(ctx,w,h,profile[0][0],profile[profile.length-1][0],
+      Math.floor(Math.min(...elevations))-1,Math.ceil(Math.max(...elevations))+1);
+    ctx.strokeStyle='#a78bfa';ctx.lineWidth=2;ctx.beginPath();
+    let connected=false;
+    for(const [km,elevation] of profile){
+      if(typeof elevation!=='number'){connected=false;continue;}
+      if(connected) ctx.lineTo(x(km),y(elevation));
+      else ctx.moveTo(x(km),y(elevation));
+      connected=true;
+    }
+    ctx.stroke();
+  }
+
   function nearestHit(canvas,list,e){
     if(!list?.length)return null;const r=canvas.getBoundingClientRect(),mx=e.clientX-r.left;
     let best=null,bd=Infinity;list.forEach(h=>{const d=Math.abs(mx-h.x);if(d<bd){bd=d;best=h}});return bd<28?best:null
@@ -1535,7 +1626,7 @@
   function downloadCSV(){
     if(!lastData)return;
     const rows=[[
-      'km','eta_taipei','rest_delay_minutes','available','reason',
+      'km','eta_taipei','rest_delay_minutes','elevation_m','average_grade_pct','estimated_speed_kmh','wind_delay_minutes','available','reason',
       'temperature_c','precipitation_mm','precipitation_start_taipei','precipitation_end_taipei','precipitation_hours','heading_deg','wind_direction_deg','wind_speed_mps',
       'tailwind_mps','headwind_mps','crosswind_mps',
       'along_effect_mps','relative_wind_angle_deg',
@@ -1543,7 +1634,7 @@
       'requested_forecast_hour','nearest_model_point_distance_km'
     ]];
     (lastData.samples||[]).forEach(s=>rows.push([
-      s.km,s.eta_taipei,s.rest_delay_minutes,s.available,s.reason,
+      s.km,s.eta_taipei,s.rest_delay_minutes,s.elevation_m,s.average_grade_pct,s.estimated_speed_kmh,s.wind_delay_minutes,s.available,s.reason,
       s.temperature_c,s.precipitation_mm,s.precipitation_start_taipei,s.precipitation_end_taipei,s.precipitation_hours,s.heading_deg,s.wind_direction_deg,s.wind_speed_mps,
       s.tailwind_mps,s.headwind_mps,s.crosswind_mps,
       s.along_effect_mps,s.relative_wind_angle_deg,
@@ -1554,8 +1645,14 @@
     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.download=`wrf3km_forecast_${Date.now()}.csv`;a.click();URL.revokeObjectURL(a.href)
   }
 
-  $('runBtn').addEventListener('click',runForecast);
-  $('nowBtn').addEventListener('click',()=>{setNow();saveSettings();updateForecastWindow()});
+  $('runBtn').addEventListener('click',()=>runForecast());
+  $('recalculateBtn').addEventListener('click',()=>runForecast(true));
+  $('nowBtn').addEventListener('click',()=>{setNow();saveSettings();updateForecastWindow();syncRecalculateButton()});
+  $('rideMode').addEventListener('change',()=>{
+    $('riderInputs').classList.toggle('hidden',$('rideMode').value!=='power');
+    saveSettings();
+  });
+  for(const id of ['powerW','riderCda','riderMass']) $(id).addEventListener('change',saveSettings);
   $('csvBtn').addEventListener('click',downloadCSV);
   $('pdfBtn').addEventListener('click',exportWholePDF);
   $('printBtn').addEventListener('click',()=>{preparePrintRests();window.print();});
@@ -1581,7 +1678,7 @@
   $('customSegmentToggle').addEventListener('change',()=>{toggleSegment();saveSettings();updateForecastWindow()});
   ['departureDate','departureTime','speed','step','startKm','endKm'].forEach(id=>{
     $(id).addEventListener('change',()=>{saveSettings();updateForecastWindow();renderRestList()});
-    $(id).addEventListener('input',()=>{updateForecastWindow();renderRestList()});
+    $(id).addEventListener('input',()=>{updateForecastWindow();renderRestList();syncRecalculateButton()});
   });
 
   bindTooltip('alongChart','alongHit');
@@ -1591,7 +1688,7 @@
   window.addEventListener('resize',()=>{
     if(lastData){
       clearTimeout(window.__resizeTimer);
-      window.__resizeTimer=setTimeout(()=>{drawAlongChart(lastData.samples||[]);drawSpeedChart(lastData.samples||[]);drawTemperatureChart(lastData.samples||[])},120)
+      window.__resizeTimer=setTimeout(()=>{drawAlongChart(lastData.samples||[]);drawSpeedChart(lastData.samples||[]);drawTemperatureChart(lastData.samples||[]);drawElevationChart(lastData.elevation_profile||[])},120)
     }
   });
 
