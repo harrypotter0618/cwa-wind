@@ -26,7 +26,7 @@ from eccodes import (
     codes_write,
 )
 
-VERSION = "0.2.14"
+VERSION = "0.2.15"
 MODEL_NAME = "CWA WRF-3KM"
 MAX_FH = 84
 STEP_H = 6
@@ -2494,6 +2494,8 @@ def _calculate_route_forecast(
                     base["average_grade_pct"] = round((sample["elevation_m"] - previous_sample["elevation_m"]) / (10 * distance), 1)
                 if applied_rider:
                     calm_seconds = sample["no_wind_seconds"] - previous_sample["no_wind_seconds"]
+                    if calm_seconds > 0:
+                        base["calm_speed_kmh"] = round(distance * 3600 / calm_seconds, 1)
                     base["wind_delay_minutes"] = round((seconds - calm_seconds) / 60, 2)
             previous_sample = sample
 

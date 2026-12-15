@@ -186,7 +186,7 @@
       <div class="subtitle">正式路線預設使用 current.gpx；也可臨時上傳 GPX 試算，不會覆蓋 current.gpx。 新模式發布期間不鎖死出發時間，並自動尋找能完整涵蓋整趟的單一 cycle。</div>
       <div id="apiState" class="api-state">API：檢查中…</div>
     </div>
-    <div class="version">UI V0.4.10</div>
+    <div class="version">UI V0.4.11</div>
   </header>
 
   <section class="panel">
@@ -381,6 +381,18 @@
         <span><i class="dot" style="background:#ef4444"></i>明顯逆風</span>
       </div>
       <div class="note">顏色代表實際沿路方向的順／逆風效益；「側風、側順風、側逆風」仍保留在沿線明細的方向分類中。</div>
+    </section>
+
+    <section class="panel">
+      <h2>各路段騎乘速度（km/h）</h2>
+      <div id="rideSpeedLegend" class="legend hidden">
+        <span><i class="dot" style="background:#38bdf8"></i>預報風況下</span>
+        <span><i class="dot" style="border:2px dashed #cbd5e1;background:transparent"></i>無風時</span>
+      </div>
+      <div class="chart-box hidden" id="rideSpeedPlot">
+        <canvas id="rideSpeedChart" role="img" aria-label="每段預報風況時速與相同功率和坡度下的無風時速"></canvas>
+      </div>
+      <p class="note" id="rideSpeedNote"></p>
     </section>
 
     <section class="panel">
@@ -1335,6 +1347,7 @@
       drawSpeedChart(data.samples||[]);
       drawTemperatureChart(data.samples||[]);
       drawElevationChart(data.elevation_profile||[]);
+      drawRideSpeedChart(data);
     });
   }
 
@@ -1411,7 +1424,7 @@
         <td>${Number(x.rest_delay_minutes||0)} 分</td>
         <td><span class="${band.cls}">${fmtLead(lh)} · ${band.label}</span></td>
         <td>${x.heading_text||'—'} ${Number.isFinite(Number(x.heading_deg))?Number(x.heading_deg).toFixed(1)+'°':'—'}</td>
-        <td>${value(x.elevation_m,'m')}</td>
+        <td>${value(Number.isFinite(x.elevation_m)?Math.round(x.elevation_m):null,'m')}</td>
         <td>${value(x.average_grade_pct,'%',true)}</td>
         <td>${value(x.estimated_speed_kmh,'km/h')}</td>
         <td>${value(x.wind_delay_minutes,'分',true)}</td>`;
@@ -1504,6 +1517,69 @@
     line('wind_speed_mps','#38bdf8');line('crosswind_mps','#f59e0b');
     ctx.font='11px -apple-system,Segoe UI,sans-serif';ctx.fillStyle='#38bdf8';ctx.fillText('總風速',55,23);ctx.fillStyle='#f59e0b';ctx.fillText('側風',110,23);
     state.speedHit=valid.map(s=>({x:x(s.km),y:y(Number(s.wind_speed_mps)),s}))
+  }
+
+  function drawRideSpeedChart(data){
+    const samples=data.samples||[];
+    const segments=[];
+    for(let i=1;i<samples.length;i++){
+      const current=samples[i], start=samples[i-1].km;
+      if(current.km>start && Number.isFinite(current.estimated_speed_kmh) && Number.isFinite(current.calm_speed_kmh)){
+        segments.push({start,end:current.km,wind:current.estimated_speed_kmh,calm:current.calm_speed_kmh});
+      }
+    }
+    const ride=data.ride||{}, show=segments.length>0;
+    $('rideSpeedPlot').classList.toggle('hidden',!show);
+    $('rideSpeedLegend').classList.toggle('hidden',!show);
+    $('rideSpeedNote').textContent=show
+      ?'同一瓦數、同一坡度的分段移動均速。藍線低於灰線時，預報風況會讓這段變慢。'
+      :ride.elevation_missing?'GPX 海拔不完整，目前採固定均速。'
+      :ride.power_model?'目前沒有可比較的路段速度。'
+      :`目前採固定均速 ${ride.speed_kmh??'—'} km/h。切換為「風坡估時」後可比較速度。`;
+    state.rideSpeedHit=[];
+    if(!show)return;
+
+    const {ctx,w,h}=prepCanvas($('rideSpeedChart'));
+    const maxSpeed=Math.max(...segments.map(segment=>Math.max(segment.wind,segment.calm)));
+    const {x,y}=axes(ctx,w,h,samples[0].km,samples.at(-1).km,0,Math.max(10,Math.ceil(maxSpeed/10)*10));
+    for(const segment of segments){
+      const left=x(segment.start),right=x(segment.end);
+      state.rideSpeedHit.push({...segment,left,right});
+      ctx.fillStyle=segment.wind>=segment.calm?'#22c55e26':'#ef444426';
+      ctx.fillRect(left,Math.min(y(segment.wind),y(segment.calm)),right-left,Math.abs(y(segment.wind)-y(segment.calm)));
+    }
+    for(const [key,color,dash] of [['wind','#38bdf8',[]],['calm','#cbd5e1',[5,4]]]){
+      ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.setLineDash(dash);ctx.beginPath();
+      let lastEnd=null;
+      for(const segment of segments){
+        const yy=y(segment[key]);
+        if(lastEnd===segment.start)ctx.lineTo(x(segment.start),yy);
+        else ctx.moveTo(x(segment.start),yy);
+        ctx.lineTo(x(segment.end),yy);
+        lastEnd=segment.end;
+      }
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  function bindRideSpeedTooltip(){
+    const canvas=$('rideSpeedChart'),tip=$('tooltip');
+    function show(event){
+      const distance=event.clientX-canvas.getBoundingClientRect().left;
+      const segment=state.rideSpeedHit?.find(s=>distance>=s.left && distance<=s.right);
+      if(!segment){tip.style.display='none';return;}
+      const delta=segment.wind-segment.calm;
+      const change=Math.abs(delta)<0.05?'兩者時速相近':`預報風況下${delta>0?'快':'慢'} ${Math.abs(delta).toFixed(1)} km/h`;
+      tip.innerHTML=`<strong>KM ${segment.start}–${segment.end}</strong><br>預報風況下 ${segment.wind.toFixed(1)} km/h<br>無風時 ${segment.calm.toFixed(1)} km/h<br>${change}`;
+      tip.style.left=Math.max(8,Math.min(window.innerWidth-220,event.clientX+12))+'px';
+      tip.style.top=Math.max(8,Math.min(window.innerHeight-110,event.clientY+12))+'px';
+      tip.style.display='block';
+    }
+    for(const type of ['pointermove','pointerdown'])canvas.addEventListener(type,show);
+    for(const type of ['pointerleave','pointercancel']){
+      canvas.addEventListener(type,()=>{tip.style.display='none'});
+    }
   }
 
   function drawTemperatureChart(samples){
@@ -1626,7 +1702,7 @@
   function downloadCSV(){
     if(!lastData)return;
     const rows=[[
-      'km','eta_taipei','rest_delay_minutes','elevation_m','average_grade_pct','estimated_speed_kmh','wind_delay_minutes','available','reason',
+      'km','eta_taipei','rest_delay_minutes','elevation_m','average_grade_pct','estimated_speed_kmh','calm_speed_kmh','wind_delay_minutes','available','reason',
       'temperature_c','precipitation_mm','precipitation_start_taipei','precipitation_end_taipei','precipitation_hours','heading_deg','wind_direction_deg','wind_speed_mps',
       'tailwind_mps','headwind_mps','crosswind_mps',
       'along_effect_mps','relative_wind_angle_deg',
@@ -1634,7 +1710,7 @@
       'requested_forecast_hour','nearest_model_point_distance_km'
     ]];
     (lastData.samples||[]).forEach(s=>rows.push([
-      s.km,s.eta_taipei,s.rest_delay_minutes,s.elevation_m,s.average_grade_pct,s.estimated_speed_kmh,s.wind_delay_minutes,s.available,s.reason,
+      s.km,s.eta_taipei,s.rest_delay_minutes,s.elevation_m,s.average_grade_pct,s.estimated_speed_kmh,s.calm_speed_kmh,s.wind_delay_minutes,s.available,s.reason,
       s.temperature_c,s.precipitation_mm,s.precipitation_start_taipei,s.precipitation_end_taipei,s.precipitation_hours,s.heading_deg,s.wind_direction_deg,s.wind_speed_mps,
       s.tailwind_mps,s.headwind_mps,s.crosswind_mps,
       s.along_effect_mps,s.relative_wind_angle_deg,
@@ -1681,6 +1757,7 @@
     $(id).addEventListener('input',()=>{updateForecastWindow();renderRestList();syncRecalculateButton()});
   });
 
+  bindRideSpeedTooltip();
   bindTooltip('alongChart','alongHit');
   bindTooltip('speedChart','speedHit');
   bindTooltip('temperatureChart','temperatureHit');
@@ -1688,7 +1765,7 @@
   window.addEventListener('resize',()=>{
     if(lastData){
       clearTimeout(window.__resizeTimer);
-      window.__resizeTimer=setTimeout(()=>{drawAlongChart(lastData.samples||[]);drawSpeedChart(lastData.samples||[]);drawTemperatureChart(lastData.samples||[]);drawElevationChart(lastData.elevation_profile||[])},120)
+      window.__resizeTimer=setTimeout(()=>{drawAlongChart(lastData.samples||[]);drawSpeedChart(lastData.samples||[]);drawTemperatureChart(lastData.samples||[]);drawElevationChart(lastData.elevation_profile||[]);drawRideSpeedChart(lastData)},120)
     }
   });
 

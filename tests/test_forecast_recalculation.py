@@ -75,6 +75,8 @@ class ForecastRecalculationTests(unittest.TestCase):
         self.assertEqual(after["ride"]["rest_minutes"], 15)
         self.assertGreater(after["samples"][-1]["headwind_mps"], first["samples"][-1]["headwind_mps"])
         self.assertGreater(after["samples"][-1]["wind_delay_minutes"], 0)
+        self.assertGreater(after["samples"][-1]["calm_speed_kmh"],
+                           after["samples"][-1]["estimated_speed_kmh"])
 
     def test_long_ride_uses_native_weather_spacing_without_prefetching_cold_hours(self):
         route = api.parse_gpx((ROOT / "ride-api/routes/current.gpx").read_bytes())
